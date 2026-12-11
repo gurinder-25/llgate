@@ -10,9 +10,12 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.retry.Retry;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 @Service
 public class OllamaService {
@@ -70,10 +73,48 @@ public class OllamaService {
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(JsonNode.class)
+                .timeout(Duration.ofSeconds(req.timeout()))
                 .map(n -> {
                     JsonNode msg = n.path("message");
                     return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"),
                             System.currentTimeMillis() - start);
+                })
+                .onErrorResume(TimeoutException.class, e -> stopModel(req.model())
+                        .flatMap(stopped -> Mono.error(new RunTimedOutException(req.model(), req.timeout(), stopped))));
+    }
+
+    private Mono<Boolean> stopModel(String model) {
+        Map<String, Object> unload = Map.of("model", model, "messages", List.of(), "keep_alive", 0);
+        Mono<Void> sendUnload = ollama.post().uri("/api/chat")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(unload)
+                .retrieve()
+                .toBodilessEntity()
+                .timeout(Duration.ofSeconds(10))
+                .then()
+                .onErrorResume(e -> Mono.empty());
+
+        Mono<Boolean> waitUntilGone = isLoaded(model)
+                .flatMap(loaded -> loaded ? Mono.<Boolean>error(new IllegalStateException("still loaded"))
+                                          : Mono.just(true))
+                .retryWhen(Retry.fixedDelay(20, Duration.ofMillis(500)))
+                .onErrorReturn(false);
+
+        return sendUnload.then(waitUntilGone);
+    }
+
+    private Mono<Boolean> isLoaded(String model) {
+        String wanted = model.contains(":") ? model : model + ":latest";
+        return ollama.get().uri("/api/ps")
+                .retrieve()
+                .bodyToMono(JsonNode.class)
+                .map(root -> {
+                    for (JsonNode m : root.path("models")) {
+                        if (wanted.equals(m.path("name").asText()) || wanted.equals(m.path("model").asText())) {
+                            return true;
+                        }
+                    }
+                    return false;
                 });
     }
 
