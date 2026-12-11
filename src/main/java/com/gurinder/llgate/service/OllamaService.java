@@ -5,6 +5,9 @@ import com.gurinder.llgate.dto.ModelInfo;
 import com.gurinder.llgate.dto.ModelList;
 import com.gurinder.llgate.dto.RunRequest;
 import com.gurinder.llgate.dto.RunResponse;
+import com.gurinder.llgate.log.RequestLog;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -19,23 +22,26 @@ import java.util.concurrent.TimeoutException;
 
 @Service
 public class OllamaService {
+    private static final Logger log = LoggerFactory.getLogger(OllamaService.class);
+
     private final WebClient ollama;
 
     public OllamaService(WebClient ollamaWebClient) {
         this.ollama = ollamaWebClient;
     }
 
-    public Mono<ModelList> listModels() {
+    public Mono<ModelList> listModels(RequestLog rl) {
         return ollama.get().uri("/api/tags")
                 .retrieve()
                 .bodyToMono(JsonNode.class)
                 .flatMapMany(root -> Flux.fromIterable(root.path("models")))
-                .flatMapSequential(m -> describe(m.path("name").asText()), 4)
+                .flatMapSequential(m -> describe(m.path("name").asText(), rl), 4)
                 .collectList()
-                .map(ModelList::new);
+                .map(ModelList::new)
+                .doOnSuccess(l -> rl.put("models", l.availableModels().size()));
     }
 
-    private Mono<ModelInfo> describe(String name) {
+    private Mono<ModelInfo> describe(String name, RequestLog rl) {
         return ollama.post().uri("/api/show")
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(Map.of("model", name))
@@ -56,16 +62,25 @@ public class OllamaService {
                     }
                     return new ModelInfo(name, thinking, maxContext);
                 })
-                .onErrorReturn(new ModelInfo(name, false, null));
+                .onErrorResume(e -> {
+                    rl.warn("no-details-for=" + name);
+                    log.debug("[{}] /api/show failed for {}: {}", rl.id(), name, e.getMessage());
+                    return Mono.just(new ModelInfo(name, false, null));
+                });
     }
 
-    public Mono<RunResponse> run(RunRequest req) {
+    public Mono<RunResponse> run(RunRequest req, RequestLog rl) {
         Map<String, Object> body = Map.of(
                 "model", req.model(),
                 "messages", List.of(Map.of("role", "user", "content", req.prompt())),
                 "stream", false,
                 "think", req.thinkingOn(),
                 "options", Map.of("num_ctx", req.contextSize()));
+        rl.put("model", req.model())
+          .put("thinking", req.thinkingOn() ? "on" : "off")
+          .put("context", req.contextSize())
+          .put("timeout", req.timeout() + "s");
+        log.debug("[{}] Prompt preview: \"{}\"", rl.id(), preview(req.prompt()));
         long start = System.currentTimeMillis();
 
         return ollama.post().uri("/api/chat")
@@ -73,17 +88,23 @@ public class OllamaService {
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(JsonNode.class)
+
                 .timeout(Duration.ofSeconds(req.timeout()))
                 .map(n -> {
+                    long ms = System.currentTimeMillis() - start;
                     JsonNode msg = n.path("message");
-                    return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"),
-                            System.currentTimeMillis() - start);
+                    rl.put("tokens", n.path("eval_count").asLong());
+                    if ("length".equals(text(n, "done_reason"))) {
+                        rl.warn("CUT-OFF (context too small)");
+                    }
+                    log.debug("[{}] Answer preview: \"{}\"", rl.id(), preview(text(msg, "content")));
+                    return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"), ms);
                 })
-                .onErrorResume(TimeoutException.class, e -> stopModel(req.model())
+                .onErrorResume(TimeoutException.class, e -> stopModel(req.model(), rl)
                         .flatMap(stopped -> Mono.error(new RunTimedOutException(req.model(), req.timeout(), stopped))));
     }
 
-    private Mono<Boolean> stopModel(String model) {
+    private Mono<Boolean> stopModel(String model, RequestLog rl) {
         Map<String, Object> unload = Map.of("model", model, "messages", List.of(), "keep_alive", 0);
         Mono<Void> sendUnload = ollama.post().uri("/api/chat")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -92,7 +113,10 @@ public class OllamaService {
                 .toBodilessEntity()
                 .timeout(Duration.ofSeconds(10))
                 .then()
-                .onErrorResume(e -> Mono.empty());
+                .onErrorResume(e -> {
+                    log.debug("[{}] Unload request failed: {}", rl.id(), e.getMessage());
+                    return Mono.empty();
+                });
 
         Mono<Boolean> waitUntilGone = isLoaded(model)
                 .flatMap(loaded -> loaded ? Mono.<Boolean>error(new IllegalStateException("still loaded"))
@@ -100,7 +124,11 @@ public class OllamaService {
                 .retryWhen(Retry.fixedDelay(20, Duration.ofMillis(500)))
                 .onErrorReturn(false);
 
-        return sendUnload.then(waitUntilGone);
+        return sendUnload.then(waitUntilGone)
+                .doOnNext(gone -> {
+                    if (gone) rl.warn("TIMED-OUT → model stopped");
+                    else rl.error("TIMED-OUT → model STILL LOADED");
+                });
     }
 
     private Mono<Boolean> isLoaded(String model) {
@@ -116,6 +144,12 @@ public class OllamaService {
                     }
                     return false;
                 });
+    }
+
+    private static String preview(String s) {
+        if (s == null) return "";
+        String one = s.replaceAll("\\s+", " ").trim();
+        return one.length() > 120 ? one.substring(0, 120) + "…" : one;
     }
 
     private static String text(JsonNode n, String field) {

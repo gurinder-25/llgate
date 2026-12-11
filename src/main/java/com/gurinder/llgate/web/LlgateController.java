@@ -3,6 +3,7 @@ package com.gurinder.llgate.web;
 import com.gurinder.llgate.dto.ModelList;
 import com.gurinder.llgate.dto.RunRequest;
 import com.gurinder.llgate.dto.RunResponse;
+import com.gurinder.llgate.log.RequestLog;
 import com.gurinder.llgate.service.OllamaService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
@@ -18,12 +19,13 @@ public class LlgateController {
     }
 
     @GetMapping("/models")
-    public Mono<ModelList> models() {
-        return ollama.listModels();
+    public Mono<ModelList> models(@RequestAttribute(RequestLoggingFilter.REQUEST_LOG) RequestLog rl) {
+        return ollama.listModels(rl);
     }
 
     @PostMapping("/run")
-    public Mono<RunResponse> run(@Valid @RequestBody RunRequest req) {
-        return ollama.run(req);
+    public Mono<RunResponse> run(@Valid @RequestBody RunRequest req,
+                                 @RequestAttribute(RequestLoggingFilter.REQUEST_LOG) RequestLog rl) {
+        return ollama.run(req, rl);
     }
 }
