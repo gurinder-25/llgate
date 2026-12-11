@@ -3,12 +3,15 @@ package com.gurinder.llgate.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.gurinder.llgate.dto.ModelInfo;
 import com.gurinder.llgate.dto.ModelList;
+import com.gurinder.llgate.dto.RunRequest;
+import com.gurinder.llgate.dto.RunResponse;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.List;
 import java.util.Map;
 
 @Service
@@ -51,5 +54,26 @@ public class OllamaService {
                     return new ModelInfo(name, thinking, maxContext);
                 })
                 .onErrorReturn(new ModelInfo(name, false, null));
+    }
+
+    public Mono<RunResponse> run(RunRequest req) {
+        Map<String, Object> body = Map.of(
+                "model", req.model(),
+                "messages", List.of(Map.of("role", "user", "content", req.prompt())),
+                "stream", false);
+        long start = System.currentTimeMillis();
+
+        return ollama.post().uri("/api/chat")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(body)
+                .retrieve()
+                .bodyToMono(JsonNode.class)
+                .map(n -> new RunResponse(req.model(), text(n.path("message"), "content"),
+                        System.currentTimeMillis() - start));
+    }
+
+    private static String text(JsonNode n, String field) {
+        JsonNode v = n.get(field);
+        return (v == null || v.isNull() || v.asText().isEmpty()) ? null : v.asText();
     }
 }
