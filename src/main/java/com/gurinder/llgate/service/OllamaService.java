@@ -60,7 +60,9 @@ public class OllamaService {
         Map<String, Object> body = Map.of(
                 "model", req.model(),
                 "messages", List.of(Map.of("role", "user", "content", req.prompt())),
-                "stream", false);
+                "stream", false,
+                "think", req.thinkingOn(),
+                "options", Map.of("num_ctx", req.contextSize()));
         long start = System.currentTimeMillis();
 
         return ollama.post().uri("/api/chat")
@@ -68,8 +70,11 @@ public class OllamaService {
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(JsonNode.class)
-                .map(n -> new RunResponse(req.model(), text(n.path("message"), "content"),
-                        System.currentTimeMillis() - start));
+                .map(n -> {
+                    JsonNode msg = n.path("message");
+                    return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"),
+                            System.currentTimeMillis() - start);
+                });
     }
 
     private static String text(JsonNode n, String field) {
