@@ -1,0 +1,92 @@
+# LLGate
+
+A small Spring Boot backend on top of [Ollama](https://ollama.com). It has two APIs:
+
+1. List the models you have installed.
+2. Run any of them with three settings: thinking on/off, context size and a hard time limit.
+
+## Run
+
+```bash
+mvn spring-boot:run          # or: mvn package && java -jar target/llgate-0.1.0.jar
+```
+
+- Port: `9434`. Ollama URL: `http://localhost:11434`. You can change both in `src/main/resources/application.properties`.
+
+## 1. List models: `GET /api/models`
+
+```bash
+curl localhost:9434/api/models
+```
+
+```json
+{ "availableModels": [ { "name": "qwen3:1.7b", "thinkingModel": true, "maxContext": 40960 } ] }
+```
+
+- `thinkingModel`: `"thinking": true` works for this model.
+- `maxContext`: the largest `context` you can send.
+
+## 2. Run a model: `POST /api/run`
+
+```bash
+curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
+  "model": "qwen3:4b",
+  "prompt": "Explain recursion",
+  "thinking": false,
+  "context": 8192,
+  "timeoutSeconds": 30
+}'
+```
+
+| Field            | What it does |
+|------------------|--------------|
+| `model`          | Required. A name from `/api/models`. |
+| `prompt`         | Required. Your question. |
+| `thinking`       | `true` or `false`. Default `false`. |
+| `context`        | Context size in tokens (256 up to the model's `maxContext`). Default `8192`. |
+| `timeoutSeconds` | Hard time limit (1 to 1800). Default `60`. |
+
+### Response (200)
+
+```json
+{ "model": "qwen3:4b", "content": "...", "thinking": null, "ms": 4210 }
+```
+
+- `thinking` holds the model's reasoning, or `null` when thinking is off.
+
+### Time limit (504)
+
+If the model goes over `timeoutSeconds`, LLGate:
+
+1. Closes the connection to Ollama.
+2. Unloads the model (same as `ollama stop <model>`).
+3. Waits up to 10s for Ollama to confirm the model is gone.
+
+```json
+{ "error": "Model 'qwen3:4b' went over the 30s time limit and was stopped.", "timedOut": true, "modelStopped": true }
+```
+
+- The next call to that model takes a few seconds longer, because it loads again.
+- A timeout stops the model for every request using it at that moment.
+
+## Logs
+
+One summary line per request, written when it finishes:
+
+```
+00:15:30.793  INFO llgate : [243d81fb] GET  /api/models 200 models=5 59ms
+00:15:30.827  INFO llgate : [2e0c113c] POST /api/run    400 error="prompt must not be blank" 27ms
+00:15:32.070  INFO llgate : [4690f041] POST /api/run    200 model=qwen3:1.7b thinking=off context=8192 timeout=60s tokens=10 1236ms
+00:15:50.095  WARN llgate : [7e533078] POST /api/run    504 model=qwen3:1.7b thinking=on context=8192 timeout=2s TIMED-OUT → model stopped 2072ms
+```
+
+| Level | When |
+|-------|------|
+| ERROR | Ollama down, other 5xx, or a model would not stop after a timeout |
+| WARN  | Timeout (model stopped), answer cut off (context too small) |
+| INFO  | Normal requests, and 4xx (caller's mistake) |
+| DEBUG | Also prompt and answer previews. Off by default. |
+
+- Logs go to the console and `logs/llgate.log` (rotates at 10MB, keeps 7 old files).
+- The `[id]` also comes back in the `X-Request-Id` response header.
+- To see previews, set `logging.level.com.gurinder.llgate=DEBUG` in `application.properties`.
