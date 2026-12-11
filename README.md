@@ -1,6 +1,8 @@
 # LLGate
 
-A small Spring Boot backend on top of [Ollama](https://ollama.com). It has two APIs:
+A minimal Spring Boot gateway for local LLMs on [Ollama](https://ollama.com): list models, run prompts with thinking on/off, context size, and a hard timeout that unloads the model.
+
+It has two APIs:
 
 1. List the models you have installed.
 2. Run any of them with three settings: thinking on/off, context size and a hard time limit.
