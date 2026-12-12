@@ -41,17 +41,24 @@ public class OllamaService {
                 .doOnSuccess(l -> rl.put("models", l.availableModels().size()));
     }
 
-    private Mono<ModelInfo> describe(String name, RequestLog rl) {
+    private Mono<JsonNode> show(String name) {
         return ollama.post().uri("/api/show")
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(Map.of("model", name))
                 .retrieve()
-                .bodyToMono(JsonNode.class)
+                .bodyToMono(JsonNode.class);
+    }
+
+    private static boolean hasCapability(JsonNode show, String capability) {
+        for (JsonNode c : show.path("capabilities")) {
+            if (capability.equals(c.asText())) return true;
+        }
+        return false;
+    }
+
+    private Mono<ModelInfo> describe(String name, RequestLog rl) {
+        return show(name)
                 .map(show -> {
-                    boolean thinking = false;
-                    for (JsonNode c : show.path("capabilities")) {
-                        if ("thinking".equals(c.asText())) thinking = true;
-                    }
                     Long maxContext = null;
                     var fields = show.path("model_info").fields();
                     while (fields.hasNext()) {
@@ -60,12 +67,12 @@ public class OllamaService {
                             maxContext = f.getValue().asLong();
                         }
                     }
-                    return new ModelInfo(name, thinking, maxContext);
+                    return new ModelInfo(name, hasCapability(show, "thinking"), hasCapability(show, "vision"), maxContext);
                 })
                 .onErrorResume(e -> {
                     rl.warn("no-details-for=" + name);
                     log.debug("[{}] /api/show failed for {}: {}", rl.id(), name, e.getMessage());
-                    return Mono.just(new ModelInfo(name, false, null));
+                    return Mono.just(new ModelInfo(name, false, false, null));
                 });
     }
 
