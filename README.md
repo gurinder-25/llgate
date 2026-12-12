@@ -15,6 +15,10 @@ mvn spring-boot:run          # or: mvn package && java -jar target/llgate-0.1.0.
 
 - Port: `9434`. Ollama URL: `http://localhost:11434`. You can change both in `src/main/resources/application.properties`.
 
+## Try it in an API tool
+
+Import `openapi.yaml` into Bruno, Postman, Insomnia or Hoppscotch. It has every endpoint and ready-made examples: thinking off, thinking on, image, and timeout.
+
 ## 1. List models: `GET /api/models`
 
 ```bash

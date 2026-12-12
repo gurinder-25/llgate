@@ -1,0 +1,205 @@
+openapi: 3.0.3
+info:
+  title: LLGate
+  version: 0.1.0
+  description: A minimal Spring Boot gateway for local LLMs on Ollama.
+servers:
+  - url: http://localhost:9434
+    description: Local
+
+paths:
+  /api/models:
+    get:
+      summary: List models
+      operationId: listModels
+      responses:
+        "200":
+          description: Installed models
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelList"
+              example:
+                availableModels:
+                  - name: qwen3:1.7b
+                    thinkingModel: true
+                    visionModel: false
+                    maxContext: 40960
+                  - name: gemma3:4b
+                    thinkingModel: false
+                    visionModel: true
+                    maxContext: 131072
+        "502":
+          $ref: "#/components/responses/OllamaDown"
+
+  /api/run:
+    post:
+      summary: Run a model
+      operationId: runModel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunRequest"
+            examples:
+              thinkingOff:
+                summary: Thinking off
+                value:
+                  model: qwen3:1.7b
+                  prompt: Explain recursion in one line
+                  thinking: false
+                  context: 8192
+                  timeoutSeconds: 30
+              thinkingOn:
+                summary: Thinking on
+                value:
+                  model: qwen3:1.7b
+                  prompt: What is 17 * 23?
+                  thinking: true
+                  context: 8192
+                  timeoutSeconds: 60
+              image:
+                summary: With an image (vision model)
+                value:
+                  model: gemma3:4b
+                  prompt: What colour is this image? One word.
+                  image: iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC
+                  thinking: false
+                  context: 8192
+                  timeoutSeconds: 60
+              timeout:
+                summary: Time limit (model gets stopped)
+                value:
+                  model: qwen3:1.7b
+                  prompt: Write a 2000-word story about a lighthouse
+                  thinking: true
+                  context: 8192
+                  timeoutSeconds: 2
+      responses:
+        "200":
+          description: The answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunResponse"
+              example:
+                model: qwen3:1.7b
+                content: Recursion is when a function calls itself.
+                thinking: null
+                ms: 723
+        "400":
+          description: Bad request (missing field, bad image, model can't read images)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: prompt must not be blank
+        "404":
+          description: Model not found in Ollama
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "Ollama: model 'nope:1b' not found"
+        "502":
+          $ref: "#/components/responses/OllamaDown"
+        "504":
+          description: Went over timeoutSeconds; the model was stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TimeoutError"
+              example:
+                error: Model 'qwen3:1.7b' went over the 2s time limit and was stopped.
+                timedOut: true
+                modelStopped: true
+
+components:
+  schemas:
+    ModelList:
+      type: object
+      properties:
+        availableModels:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelInfo"
+    ModelInfo:
+      type: object
+      properties:
+        name:
+          type: string
+        thinkingModel:
+          type: boolean
+          description: '"thinking": true works for this model'
+        visionModel:
+          type: boolean
+          description: The model can read an image
+        maxContext:
+          type: integer
+          nullable: true
+          description: Largest context the model supports
+    RunRequest:
+      type: object
+      required: [model, prompt]
+      properties:
+        model:
+          type: string
+          description: A name from /api/models
+        prompt:
+          type: string
+        image:
+          type: string
+          description: Optional. One image as base64 (a data:image/...;base64, prefix is fine). Max 10 MB.
+        thinking:
+          type: boolean
+          default: false
+        context:
+          type: integer
+          minimum: 256
+          maximum: 1048576
+          default: 8192
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+          default: 60
+    RunResponse:
+      type: object
+      properties:
+        model:
+          type: string
+        content:
+          type: string
+        thinking:
+          type: string
+          nullable: true
+          description: The model's reasoning, null when thinking is off
+        ms:
+          type: integer
+          description: Time taken in milliseconds
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+    TimeoutError:
+      type: object
+      properties:
+        error:
+          type: string
+        timedOut:
+          type: boolean
+        modelStopped:
+          type: boolean
+  responses:
+    OllamaDown:
+      description: Ollama is not running
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Cannot reach Ollama. Is it running?
