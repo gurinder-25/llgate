@@ -4,8 +4,13 @@ info:
   version: 0.1.0
   description: A minimal Spring Boot gateway for local LLMs on Ollama.
 servers:
-  - url: http://localhost:9434
+  - url: http://{host}:{port}
     description: Local
+    variables:
+      host:
+        default: localhost
+      port:
+        default: "9434"
 
 paths:
   /api/models:
