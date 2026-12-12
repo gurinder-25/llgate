@@ -17,8 +17,7 @@ mvn spring-boot:run          # or: mvn package && java -jar target/llgate-0.1.0.
 
 ## Try it in an API tool
 
-- `llgate.collection.json`: ready-made requests (thinking off, thinking on, image, timeout) with variables `baseUrl`, `model`, `visionModel` and `context`. Import it into Bruno, Postman, Insomnia, Hoppscotch or Thunder Client (Postman Collection v2.1 format).
-- `openapi.yaml`: the full API contract (OpenAPI 3.0), for docs or tools that read OpenAPI.
+Import `llgate.collection.json` into Bruno, Postman, Insomnia, Hoppscotch or Thunder Client (Postman Collection v2.1 format). It has ready-made requests (thinking off, thinking on, image, timeout) and variables `baseUrl`, `model`, `visionModel` and `context`.
 
 ## 1. List models: `GET /api/models`
 
