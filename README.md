@@ -22,10 +22,11 @@ curl localhost:9434/api/models
 ```
 
 ```json
-{ "availableModels": [ { "name": "qwen3:1.7b", "thinkingModel": true, "maxContext": 40960 } ] }
+{ "availableModels": [ { "name": "qwen3:1.7b", "thinkingModel": true, "visionModel": false, "maxContext": 40960 } ] }
 ```
 
 - `thinkingModel`: `"thinking": true` works for this model.
+- `visionModel`: the model can read an `image`.
 - `maxContext`: the largest `context` you can send.
 
 ## 2. Run a model: `POST /api/run`
@@ -44,6 +45,7 @@ curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
 |------------------|--------------|
 | `model`          | Required. A name from `/api/models`. |
 | `prompt`         | Required. Your question. |
+| `image`          | Optional. One image as base64 (a `data:image/...;base64,` prefix is fine). Max 10 MB. Only for models with `visionModel: true`. |
 | `thinking`       | `true` or `false`. Default `false`. |
 | `context`        | Context size in tokens (256 up to the model's `maxContext`). Default `8192`. |
 | `timeoutSeconds` | Hard time limit (1 to 1800). Default `60`. |

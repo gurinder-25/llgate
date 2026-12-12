@@ -16,6 +16,7 @@ import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeoutException;
 @Service
 public class OllamaService {
     private static final Logger log = LoggerFactory.getLogger(OllamaService.class);
+    private static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
     private final WebClient ollama;
 
@@ -77,17 +79,29 @@ public class OllamaService {
     }
 
     public Mono<RunResponse> run(RunRequest req, RequestLog rl) {
-        Map<String, Object> body = Map.of(
-                "model", req.model(),
-                "messages", List.of(Map.of("role", "user", "content", req.prompt())),
-                "stream", false,
-                "think", req.thinkingOn(),
-                "options", Map.of("num_ctx", req.contextSize()));
         rl.put("model", req.model())
           .put("thinking", req.thinkingOn() ? "on" : "off")
           .put("context", req.contextSize())
           .put("timeout", req.timeout() + "s");
+        if (req.hasImage()) rl.put("image", "yes");
         log.debug("[{}] Prompt preview: \"{}\"", rl.id(), preview(req.prompt()));
+
+        Mono<String> image = req.hasImage()
+                ? Mono.fromCallable(() -> cleanImage(req.image())).flatMap(img -> checkVision(req.model()).thenReturn(img))
+                : Mono.just("");
+        return image.flatMap(img -> chat(req, img, rl));
+    }
+
+    private Mono<RunResponse> chat(RunRequest req, String image, RequestLog rl) {
+        Map<String, Object> message = image.isEmpty()
+                ? Map.of("role", "user", "content", req.prompt())
+                : Map.of("role", "user", "content", req.prompt(), "images", List.of(image));
+        Map<String, Object> body = Map.of(
+                "model", req.model(),
+                "messages", List.of(message),
+                "stream", false,
+                "think", req.thinkingOn(),
+                "options", Map.of("num_ctx", req.contextSize()));
         long start = System.currentTimeMillis();
 
         return ollama.post().uri("/api/chat")
@@ -95,7 +109,6 @@ public class OllamaService {
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(JsonNode.class)
-
                 .timeout(Duration.ofSeconds(req.timeout()))
                 .map(n -> {
                     long ms = System.currentTimeMillis() - start;
@@ -109,6 +122,28 @@ public class OllamaService {
                 })
                 .onErrorResume(TimeoutException.class, e -> stopModel(req.model(), rl)
                         .flatMap(stopped -> Mono.error(new RunTimedOutException(req.model(), req.timeout(), stopped))));
+    }
+
+    private static String cleanImage(String image) {
+        String data = image.contains("base64,") ? image.substring(image.indexOf("base64,") + 7) : image;
+        data = data.replaceAll("\\s", "");
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(data);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("image is not valid base64");
+        }
+        if (bytes.length > MAX_IMAGE_BYTES) {
+            throw new IllegalArgumentException("image is too big (max 10 MB)");
+        }
+        return data;
+    }
+
+    private Mono<Void> checkVision(String model) {
+        return show(model).flatMap(show -> hasCapability(show, "vision")
+                ? Mono.<Void>empty()
+                : Mono.error(new IllegalArgumentException(
+                        "model '" + model + "' can't read images, pick one with visionModel: true")));
     }
 
     private Mono<Boolean> stopModel(String model, RequestLog rl) {
