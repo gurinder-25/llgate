@@ -35,13 +35,48 @@ curl localhost:9434/api/models
 
 ## 2. Run a model: `POST /api/run`
 
+All fields:
+
+```json
+{
+  "model": "qwen3:1.7b",
+  "prompt": "Explain recursion",
+  "image": "<base64>",
+  "thinking": false,
+  "context": 8192,
+  "timeoutSeconds": 30,
+  "stream": false
+}
+```
+
+Only `model` and `prompt` are required.
+
+**Basic**
+
 ```bash
 curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
-  "model": "qwen3:4b",
-  "prompt": "Explain recursion",
+  "model": "qwen3:1.7b",
+  "prompt": "Explain recursion in one line",
   "thinking": false,
   "context": 8192,
   "timeoutSeconds": 30
+}'
+```
+
+**With an image** (works with any model)
+
+```bash
+printf '{"model": "qwen3:1.7b", "prompt": "What is in this image?", "image": "%s"}' "$(base64 -i photo.png)" \
+  | curl localhost:9434/api/run -H 'Content-Type: application/json' -d @-
+```
+
+**Streaming** (`-N` shows each piece as it arrives)
+
+```bash
+curl -N localhost:9434/api/run -H 'Content-Type: application/json' -d '{
+  "model": "qwen3:1.7b",
+  "prompt": "Explain recursion in one line",
+  "stream": true
 }'
 ```
 
@@ -58,7 +93,7 @@ curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
 ### Response (200)
 
 ```json
-{ "model": "qwen3:4b", "content": "...", "thinking": null, "ms": 4210 }
+{ "model": "qwen3:1.7b", "content": "...", "thinking": null, "ms": 4210 }
 ```
 
 - `thinking` holds the model's reasoning, or `null` when thinking is off.
@@ -85,7 +120,7 @@ If the model goes over `timeoutSeconds`, LLGate:
 3. Waits up to 10s for Ollama to confirm the model is gone.
 
 ```json
-{ "error": "Model 'qwen3:4b' went over the 30s time limit and was stopped.", "timedOut": true, "modelStopped": true }
+{ "error": "Model 'qwen3:1.7b' went over the 30s time limit and was stopped.", "timedOut": true, "modelStopped": true }
 ```
 
 - The next call to that model takes a few seconds longer, because it loads again.
