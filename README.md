@@ -17,7 +17,7 @@ mvn spring-boot:run          # or: mvn package && java -jar target/llgate-0.1.0.
 
 ## Try it in an API tool
 
-Import `llgate.collection.json` into Bruno, Postman, Insomnia, Hoppscotch or Thunder Client (Postman Collection v2.1 format). It has ready-made requests (thinking off, thinking on, image, timeout) and variables `baseUrl`, `model`, `visionModel` and `context`.
+Import `llgate.collection.json` into Bruno, Postman, Insomnia, Hoppscotch or Thunder Client (Postman Collection v2.1 format). It has ready-made requests (thinking off, thinking on, image, image on a text-only model, stream, timeout) and variables `baseUrl`, `model`, `visionModel` and `context`.
 
 ## 1. List models: `GET /api/models`
 
@@ -30,7 +30,7 @@ curl localhost:9434/api/models
 ```
 
 - `thinkingModel`: `"thinking": true` works for this model.
-- `visionModel`: the model can read an `image`.
+- `visionModel`: the model reads images itself. If `false`, an image still works: `gemma3:4b` describes it first (set by `llgate.image-model`).
 - `maxContext`: the largest `context` you can send.
 
 ## 2. Run a model: `POST /api/run`
@@ -49,10 +49,11 @@ curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
 |------------------|--------------|
 | `model`          | Required. A name from `/api/models`. |
 | `prompt`         | Required. Your question. |
-| `image`          | Optional. One image as base64 (a `data:image/...;base64,` prefix is fine). Max 10 MB. Only for models with `visionModel: true`. |
+| `image`          | Optional. One image as base64 (a `data:image/...;base64,` prefix is fine). Max 10 MB. Works with any model. |
 | `thinking`       | `true` or `false`. Default `false`. |
 | `context`        | Context size in tokens (256 up to the model's `maxContext`). Default `8192`. |
-| `timeoutSeconds` | Hard time limit (1 to 1800). Default `60`. |
+| `timeoutSeconds` | Hard time limit (1 to 1800). Default `60`. Covers everything, including the image step. |
+| `stream`         | `true` sends the answer piece by piece (Server-Sent Events). Default `false`. |
 
 ### Response (200)
 
@@ -61,6 +62,19 @@ curl localhost:9434/api/run -H 'Content-Type: application/json' -d '{
 ```
 
 - `thinking` holds the model's reasoning, or `null` when thinking is off.
+
+### Streaming (`"stream": true`)
+
+```
+event: thinking   data: {"text":"Let me look..."}
+event: content    data: {"text":"The image is red."}
+event: done       data: {"model":"qwen3:1.7b","ms":4120}
+```
+
+- `thinking` events appear only when thinking is on.
+- Errors before the stream starts come back as normal JSON errors (400, 404, 502, 504).
+- Errors during the stream arrive as a last `event: error`, e.g. `{"error":"...","timedOut":true,"modelStopped":true}`.
+- Closing the connection early stops the model.
 
 ### Time limit (504)
 

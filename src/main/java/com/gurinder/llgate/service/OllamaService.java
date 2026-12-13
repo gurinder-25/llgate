@@ -8,7 +8,9 @@ import com.gurinder.llgate.dto.RunResponse;
 import com.gurinder.llgate.log.RequestLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
@@ -16,10 +18,12 @@ import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class OllamaService {
@@ -27,9 +31,11 @@ public class OllamaService {
     private static final int MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
     private final WebClient ollama;
+    private final String imageModel;
 
-    public OllamaService(WebClient ollamaWebClient) {
+    public OllamaService(WebClient ollamaWebClient, @Value("${llgate.image-model:gemma3:4b}") String imageModel) {
         this.ollama = ollamaWebClient;
+        this.imageModel = imageModel;
     }
 
     public Mono<ModelList> listModels(RequestLog rl) {
@@ -79,49 +85,160 @@ public class OllamaService {
     }
 
     public Mono<RunResponse> run(RunRequest req, RequestLog rl) {
+        logStart(req, rl);
+        long start = System.currentTimeMillis();
+        AtomicReference<String> running = new AtomicReference<>(req.model());
+
+        return prepare(req, rl, running)
+                .flatMap(p -> {
+                    running.set(req.model());
+                    return ollama.post().uri("/api/chat")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(chatBody(req, p, false))
+                            .retrieve()
+                            .bodyToMono(JsonNode.class);
+                })
+                .timeout(Duration.ofSeconds(req.timeout()))
+                .map(n -> {
+                    finish(n, req, rl);
+                    JsonNode msg = n.path("message");
+                    return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"),
+                            System.currentTimeMillis() - start);
+                })
+                .onErrorResume(TimeoutException.class, e -> timedOut(running.get(), req, rl))
+                .doOnCancel(() -> stopModel(running.get(), rl, "DISCONNECTED").subscribe());
+    }
+
+    public Mono<Flux<ServerSentEvent<Object>>> runStream(RunRequest req, RequestLog rl) {
+        logStart(req, rl);
+        rl.put("stream", "on");
+        long start = System.currentTimeMillis();
+        long deadline = start + req.timeout() * 1000L;
+        AtomicReference<String> running = new AtomicReference<>(req.model());
+
+        return prepare(req, rl, running)
+                .timeout(Duration.ofSeconds(req.timeout()))
+                .onErrorResume(TimeoutException.class, e -> timedOut(running.get(), req, rl))
+                .map(p -> {
+                    running.set(req.model());
+                    return streamAnswer(req, p, rl, running, start, deadline);
+                });
+    }
+
+    private Flux<ServerSentEvent<Object>> streamAnswer(RunRequest req, Prepared p, RequestLog rl,
+                                                       AtomicReference<String> running, long start, long deadline) {
+        return ollama.post().uri("/api/chat")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_NDJSON)
+                .bodyValue(chatBody(req, p, true))
+                .retrieve()
+                .bodyToFlux(JsonNode.class)
+                .timeout(Mono.delay(timeLeft(deadline)), n -> Mono.delay(timeLeft(deadline)))
+                .concatMapIterable(n -> toEvents(n, req, rl, start))
+                .onErrorResume(TimeoutException.class, e -> stopModel(running.get(), rl, "TIMED-OUT")
+                        .map(stopped -> event("error", Map.of(
+                                "error", new RunTimedOutException(running.get(), req.timeout(), stopped).getMessage(),
+                                "timedOut", true,
+                                "modelStopped", stopped))))
+                .onErrorResume(e -> !(e instanceof TimeoutException), e -> {
+                    rl.error("STREAM-FAILED");
+                    rl.put("error", e.getMessage());
+                    return Mono.just(event("error", Map.of("error", String.valueOf(e.getMessage()))));
+                })
+                .doOnCancel(() -> stopModel(running.get(), rl, "DISCONNECTED").subscribe());
+    }
+
+    private List<ServerSentEvent<Object>> toEvents(JsonNode n, RunRequest req, RequestLog rl, long start) {
+        List<ServerSentEvent<Object>> events = new ArrayList<>();
+        JsonNode msg = n.path("message");
+        String thinking = text(msg, "thinking");
+        String content = text(msg, "content");
+        if (thinking != null) events.add(event("thinking", Map.of("text", thinking)));
+        if (content != null) events.add(event("content", Map.of("text", content)));
+        if (n.path("done").asBoolean(false)) {
+            finish(n, req, rl);
+            events.add(event("done", Map.of("model", req.model(), "ms", System.currentTimeMillis() - start)));
+        }
+        return events;
+    }
+
+    private static ServerSentEvent<Object> event(String name, Object data) {
+        return ServerSentEvent.<Object>builder(data).event(name).build();
+    }
+
+    private static Duration timeLeft(long deadline) {
+        return Duration.ofMillis(Math.max(0, deadline - System.currentTimeMillis()));
+    }
+
+    private void logStart(RunRequest req, RequestLog rl) {
         rl.put("model", req.model())
           .put("thinking", req.thinkingOn() ? "on" : "off")
           .put("context", req.contextSize())
           .put("timeout", req.timeout() + "s");
-        if (req.hasImage()) rl.put("image", "yes");
         log.debug("[{}] Prompt preview: \"{}\"", rl.id(), preview(req.prompt()));
-
-        Mono<String> image = req.hasImage()
-                ? Mono.fromCallable(() -> cleanImage(req.image())).flatMap(img -> checkVision(req.model()).thenReturn(img))
-                : Mono.just("");
-        return image.flatMap(img -> chat(req, img, rl));
     }
 
-    private Mono<RunResponse> chat(RunRequest req, String image, RequestLog rl) {
-        Map<String, Object> message = image.isEmpty()
-                ? Map.of("role", "user", "content", req.prompt())
-                : Map.of("role", "user", "content", req.prompt(), "images", List.of(image));
-        Map<String, Object> body = Map.of(
-                "model", req.model(),
-                "messages", List.of(message),
-                "stream", false,
-                "think", req.thinkingOn(),
-                "options", Map.of("num_ctx", req.contextSize()));
-        long start = System.currentTimeMillis();
+    private void finish(JsonNode n, RunRequest req, RequestLog rl) {
+        rl.put("tokens", n.path("eval_count").asLong());
+        if ("length".equals(text(n, "done_reason"))) {
+            rl.warn("CUT-OFF (context too small)");
+        }
+    }
 
+    private <T> Mono<T> timedOut(String model, RunRequest req, RequestLog rl) {
+        return stopModel(model, rl, "TIMED-OUT")
+                .flatMap(stopped -> Mono.error(new RunTimedOutException(model, req.timeout(), stopped)));
+    }
+
+    private record Prepared(String prompt, String image) {}
+
+    private Mono<Prepared> prepare(RunRequest req, RequestLog rl, AtomicReference<String> running) {
+        if (!req.hasImage()) return Mono.just(new Prepared(req.prompt(), null));
+        return Mono.fromCallable(() -> cleanImage(req.image()))
+                .flatMap(img -> show(req.model()).flatMap(show -> {
+                    if (hasCapability(show, "vision")) {
+                        rl.put("image", "direct");
+                        return Mono.just(new Prepared(req.prompt(), img));
+                    }
+                    rl.put("image", "via-" + imageModel);
+                    running.set(imageModel);
+                    return describeImage(img, req.prompt(), rl)
+                            .map(description -> new Prepared(
+                                    "The user attached an image. Here is a description of it:\n\n"
+                                            + description + "\n\n" + req.prompt(), null));
+                }));
+    }
+
+    private Mono<String> describeImage(String image, String prompt, RequestLog rl) {
+        String ask = "Describe this image in detail. Include any text, numbers, objects, colours and layout. "
+                + "Focus on what is needed to answer this request: " + prompt;
+        Map<String, Object> body = Map.of(
+                "model", imageModel,
+                "messages", List.of(Map.of("role", "user", "content", ask, "images", List.of(image))),
+                "stream", false,
+                "options", Map.of("num_ctx", 8192));
         return ollama.post().uri("/api/chat")
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body)
                 .retrieve()
                 .bodyToMono(JsonNode.class)
-                .timeout(Duration.ofSeconds(req.timeout()))
                 .map(n -> {
-                    long ms = System.currentTimeMillis() - start;
-                    JsonNode msg = n.path("message");
-                    rl.put("tokens", n.path("eval_count").asLong());
-                    if ("length".equals(text(n, "done_reason"))) {
-                        rl.warn("CUT-OFF (context too small)");
-                    }
-                    log.debug("[{}] Answer preview: \"{}\"", rl.id(), preview(text(msg, "content")));
-                    return new RunResponse(req.model(), text(msg, "content"), text(msg, "thinking"), ms);
-                })
-                .onErrorResume(TimeoutException.class, e -> stopModel(req.model(), rl)
-                        .flatMap(stopped -> Mono.error(new RunTimedOutException(req.model(), req.timeout(), stopped))));
+                    String description = text(n.path("message"), "content");
+                    log.debug("[{}] Image description preview: \"{}\"", rl.id(), preview(description));
+                    return description == null ? "" : description;
+                });
+    }
+
+    private static Map<String, Object> chatBody(RunRequest req, Prepared p, boolean stream) {
+        Map<String, Object> message = p.image() == null
+                ? Map.of("role", "user", "content", p.prompt())
+                : Map.of("role", "user", "content", p.prompt(), "images", List.of(p.image()));
+        return Map.of(
+                "model", req.model(),
+                "messages", List.of(message),
+                "stream", stream,
+                "think", req.thinkingOn(),
+                "options", Map.of("num_ctx", req.contextSize()));
     }
 
     private static String cleanImage(String image) {
@@ -139,14 +256,7 @@ public class OllamaService {
         return data;
     }
 
-    private Mono<Void> checkVision(String model) {
-        return show(model).flatMap(show -> hasCapability(show, "vision")
-                ? Mono.<Void>empty()
-                : Mono.error(new IllegalArgumentException(
-                        "model '" + model + "' can't read images, pick one with visionModel: true")));
-    }
-
-    private Mono<Boolean> stopModel(String model, RequestLog rl) {
+    private Mono<Boolean> stopModel(String model, RequestLog rl, String reason) {
         Map<String, Object> unload = Map.of("model", model, "messages", List.of(), "keep_alive", 0);
         Mono<Void> sendUnload = ollama.post().uri("/api/chat")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -168,8 +278,8 @@ public class OllamaService {
 
         return sendUnload.then(waitUntilGone)
                 .doOnNext(gone -> {
-                    if (gone) rl.warn("TIMED-OUT → model stopped");
-                    else rl.error("TIMED-OUT → model STILL LOADED");
+                    if (gone) rl.warn(reason + " → " + model + " stopped");
+                    else rl.error(reason + " → " + model + " STILL LOADED");
                 });
     }
 
